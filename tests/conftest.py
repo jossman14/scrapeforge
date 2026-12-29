@@ -6,13 +6,31 @@ import os
 import pytest
 import httpx
 
+# Regression tests run the app in-process against throwaway services. These must be
+# set before any ``api.*`` module is imported (they are read at import time).
+if os.environ.get("TEST_DATABASE_URL"):
+    os.environ["DATABASE_URL"] = os.environ["TEST_DATABASE_URL"]
+if os.environ.get("TEST_REDIS_URL"):
+    os.environ["REDIS_URL"] = os.environ["TEST_REDIS_URL"]
+
 
 # ---------------------------------------------------------------------------
 # Integration-test configuration
 # ---------------------------------------------------------------------------
 
-BASE_URL = os.environ.get("SCRAPEFORGE_BASE_URL", "http://localhost:3002")
+# No default: port 3002 may belong to some other service on the host.
+BASE_URL = os.environ.get("SCRAPEFORGE_BASE_URL", "")
 TEST_API_KEY = os.environ.get("SCRAPEFORGE_TEST_KEY", "test-key-changeme")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Live-stack tests need an explicit target; never guess one."""
+    if BASE_URL:
+        return
+    skip = pytest.mark.skip(reason="live-stack test: set SCRAPEFORGE_BASE_URL to run")
+    for item in items:
+        if item.get_closest_marker("integration") and "regression" not in item.nodeid:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")

@@ -6,9 +6,9 @@ All external I/O is mocked — no network calls, no real scrapling imports.
 from __future__ import annotations
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
-from api.engine.fetch import FetchResult, FetchOptions, fetch_with_fallback
+from api.engine.fetch import FetchResult, fetch_with_fallback
 from api.engine.convert import html_to_markdown, extract_links
 
 

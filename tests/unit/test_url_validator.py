@@ -44,7 +44,7 @@ async def test_blocks_loopback():
 async def test_blocks_link_local_metadata():
     """169.254.x.x (AWS/GCP metadata service) must be blocked."""
     with patch("socket.getaddrinfo", return_value=_make_addrinfo("169.254.169.254")):
-        with pytest.raises(ValueError, match="private or reserved"):
+        with pytest.raises(ValueError, match="not allowed"):
             await validate_url("http://169.254.169.254/latest/meta-data/")
 
 

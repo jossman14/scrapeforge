@@ -6,12 +6,16 @@ Run: pytest tests/ -v
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import httpx
 
 
-BASE_URL = "http://localhost:3002"
-API_KEY = "test-key-changeme"
+pytestmark = pytest.mark.integration
+
+BASE_URL = os.environ.get("SCRAPEFORGE_BASE_URL", "")
+API_KEY = os.environ.get("SCRAPEFORGE_TEST_KEY", "test-key-changeme")
 
 
 @pytest.fixture
