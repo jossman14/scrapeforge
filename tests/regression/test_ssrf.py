@@ -15,7 +15,7 @@ from api.engine import fetch, safe_http, url_validator
 from .conftest import ARTICLE
 
 
-@pytest.mark.parametrize("address", ["64:ff9b::a00:1", "64:ff9b::7f00:1", "2002:a9fe:a9fe::1"])
+@pytest.mark.parametrize("address", ["64:ff9b::a00:1", "64:ff9b::7f00:1", "2002:a9fe:a9fe::1", "fec0::1"])
 def test_addresses_embedding_private_ipv4_are_blocked(address):
     assert url_validator.is_blocked_ip(address)
 

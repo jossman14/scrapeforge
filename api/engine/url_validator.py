@@ -101,6 +101,7 @@ def is_blocked_ip(addr: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
         or ip.is_multicast
+        or getattr(ip, "is_site_local", False)  # fec0::/10, which is_global accepts
     ):
         return True
 
