@@ -37,7 +37,7 @@ class ScrapeRequest(BaseModel):
     formats: list[str] = Field(
         default=["markdown"],
         max_length=10,
-        description="Output formats: markdown, html, rawHtml, links, screenshot, json",
+        description="Output formats: markdown, html, rawHtml, links, screenshot (always null)",
     )
     only_main_content: bool = Field(default=True, alias="onlyMainContent")
     wait_for: int = Field(default=0, alias="waitFor", ge=0, le=30000)
