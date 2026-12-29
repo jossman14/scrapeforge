@@ -1,8 +1,15 @@
 x-common-env: &common-env
   REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-  DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:postgres@postgres:5432/scrapeforge}
+  DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/scrapeforge}
   PLAYWRIGHT_URL: ${PLAYWRIGHT_URL:-http://playwright:3000/render}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  USER_AGENT: ${USER_AGENT:-}
+  BROWSER_HEADERS: ${BROWSER_HEADERS:-}
+  PER_HOST_CONCURRENCY: ${PER_HOST_CONCURRENCY:-2}
+  # LLM settings for /v1/extract (the endpoint runs inside the api service)
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+  LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
 
 x-logging: &logging
   driver: json-file
@@ -24,9 +31,11 @@ services:
       <<: *common-env
       PORT: ${PORT:-3002}
       HOST: ${HOST:-0.0.0.0}
-      API_AUTH_KEY: ${API_AUTH_KEY:-changeme_generate_a_real_key}
-      ADMIN_KEY: ${ADMIN_KEY:-changeme_set_a_strong_admin_key}
-      WORKERS: ${WORKERS:-2}
+      KEY_HASH_SECRET: ${KEY_HASH_SECRET:-}
+      # Empty, short or example values keep the dashboard switched off.
+      ADMIN_KEY: ${ADMIN_KEY:-}
+      ADMIN_COOKIE_SECURE: ${ADMIN_COOKIE_SECURE:-}
+      MAX_ACTIVE_JOBS_PER_KEY: ${MAX_ACTIVE_JOBS_PER_KEY:-50}
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,10 +62,6 @@ services:
     cpus: '0.5'
     environment:
       <<: *common-env
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
-      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
-      PROXY_SERVER: ${PROXY_SERVER:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -71,6 +76,32 @@ services:
     restart: unless-stopped
     networks:
       - backend
+      - api  # the worker fetches public sites itself
+    logging: *logging
+
+  # The renderer's only way out: resolves, checks and pins every connection.
+  egress:
+    image: scrapeforge-api:latest  # built by the api service
+    pull_policy: never
+    command: ["python", "-m", "api.engine.egress_proxy"]
+    mem_limit: 64m
+    cpus: '0.25'
+    environment:
+      EGRESS_HOST: 0.0.0.0
+      EGRESS_PORT: 3128
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 3128), 3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - backend
+      - api
     logging: *logging
 
   playwright:
@@ -82,6 +113,10 @@ services:
     environment:
       PORT: 3000
       NODE_ENV: production
+      EGRESS_PROXY: http://egress:3128
+      USER_AGENT: ${USER_AGENT:-}
+    depends_on:
+      - egress
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
       interval: 20s
@@ -97,7 +132,7 @@ services:
     image: redis:7-alpine
     mem_limit: 128m
     cpus: '0.25'
-    command: redis-server --maxmemory 100mb --maxmemory-policy allkeys-lru
+    command: redis-server --maxmemory 100mb --maxmemory-policy volatile-lru
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -118,7 +153,8 @@ services:
     environment:
       POSTGRES_DB: scrapeforge
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      # Not published on the host. Changing it does not update an existing volume.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d scrapeforge"]
       interval: 10s

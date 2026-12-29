@@ -5,17 +5,22 @@ No content scraping — only discovers URLs. Returns synchronously.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
+
 import defusedxml.ElementTree as ElementTree
+import redis.asyncio as aioredis
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import AnyHttpUrl, BaseModel, Field
 
 from api.auth.rate_limit import check_rate_limit
 from api.db.models import ApiKey
-from api.engine.fetch import FetchOptions, _fetch_static
+from api.engine.fetch import USER_AGENT, FetchOptions, FetchResult, _fetch_static
 from api.engine.convert import extract_links
+from api.deps import get_redis
+from api.engine.robots import is_allowed
 from api.engine.safe_http import safe_get_async
 from api.engine.url_validator import validate_url
 
@@ -44,12 +49,13 @@ class MapResponse(BaseModel):
 async def map_site(
     body: MapRequest,
     api_key: ApiKey = Depends(check_rate_limit),
+    redis: aioredis.Redis = Depends(get_redis),
 ) -> MapResponse:
     seed_url = str(body.url)
     try:
         await validate_url(seed_url)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     collected: set[str] = set()
 
     # Step 1: Parse sitemap.xml
@@ -58,12 +64,13 @@ async def map_site(
         collected.update(sitemap_urls)
         log.info("map_sitemap url=%s found=%d", seed_url, len(sitemap_urls))
 
-    # Step 2: Shallow link extraction from the seed page
+    # Step 2: Shallow link extraction from the seed page (only if robots.txt allows)
     opts = FetchOptions(timeout=15)
     try:
-        result = await _fetch_static(seed_url, opts)
+        allowed = await is_allowed(seed_url, redis)
+        result = await _fetch_static(seed_url, opts) if allowed else FetchResult()
         if result.html:
-            page_links = extract_links(result.html, seed_url)
+            page_links = await asyncio.to_thread(extract_links, result.html, seed_url)
             # Filter to same domain unless allow_external
             base_domain = urlparse(seed_url).netloc
             same_domain = [u for u in page_links if urlparse(u).netloc == base_domain]
@@ -85,7 +92,7 @@ async def _parse_sitemap(base_url: str) -> list[str]:
         # Guarded fetch: sitemap host is attacker-supplied (map/crawl seed).
         resp = await safe_get_async(
             sitemap_url,
-            headers={"User-Agent": "ScrapeForge/1.0"},
+            headers={"User-Agent": USER_AGENT},
             timeout=10.0,
             max_bytes=_MAX_SITEMAP_BYTES,
         )
@@ -94,7 +101,8 @@ async def _parse_sitemap(base_url: str) -> list[str]:
 
         root = ElementTree.fromstring(resp.text)
         ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
-        urls = [loc.text for loc in root.findall(".//sm:loc", ns) if loc.text]
+        locations = (loc.text.strip() for loc in root.findall(".//sm:loc", ns) if loc.text)
+        urls = [u for u in locations if u.startswith(("http://", "https://"))]
         return urls
     except Exception as exc:
         log.debug("sitemap_parse_error url=%s error=%s", sitemap_url, exc)

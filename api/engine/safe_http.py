@@ -10,7 +10,9 @@ Every request made through this module is:
 * **redirect-bounded** — ``follow_redirects`` is disabled at the transport
   level and hops are walked manually, at most :data:`MAX_REDIRECTS` of them;
 * **size-bounded** — the body is streamed and truncated at
-  :data:`MAX_RESPONSE_BYTES` so a hostile origin cannot fill Postgres.
+  :data:`MAX_RESPONSE_BYTES` so a hostile origin cannot fill Postgres;
+* **time-bounded** — ``timeout`` is a budget for the whole fetch, so a server
+  dripping one byte at a time cannot hold a worker forever.
 
 TLS note: the certificate is verified against ``sni_hostname`` (the real
 hostname), *not* against the pinned IP, so pinning does not weaken TLS.
@@ -18,6 +20,8 @@ hostname), *not* against the pinned IP, so pinning does not weaken TLS.
 
 from __future__ import annotations
 
+import asyncio
+import codecs
 import logging
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlparse
@@ -48,7 +52,11 @@ class SafeResponse:
 
     @property
     def text(self) -> str:
-        return self.content.decode(self.encoding, errors="replace")
+        try:
+            codecs.lookup(self.encoding)
+            return self.content.decode(self.encoding, errors="replace")
+        except (LookupError, ValueError):  # server sent a made-up charset
+            return self.content.decode("utf-8", errors="replace")
 
 
 def _prepare(url: str, headers: dict[str, str] | None):
@@ -85,37 +93,6 @@ def _finish(current_url: str, resp: httpx.Response, body: bytes, truncated: bool
     )
 
 
-def safe_get(
-    url: str,
-    *,
-    headers: dict[str, str] | None = None,
-    timeout: float = 30.0,
-    max_bytes: int = MAX_RESPONSE_BYTES,
-    max_redirects: int = MAX_REDIRECTS,
-) -> SafeResponse:
-    """Blocking guarded GET. Raises ``BlockedURLError`` for unsafe targets."""
-    current = url
-    for hop in range(max_redirects + 1):
-        connect_url, req_headers, extensions = _prepare(current, headers)
-        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            with client.stream(
-                "GET", connect_url, headers=req_headers, extensions=extensions
-            ) as resp:
-                location = (
-                    resp.headers.get("location")
-                    if resp.status_code in _REDIRECT_STATUSES
-                    else None
-                )
-                if location is None:
-                    body, truncated = _read_capped(resp, max_bytes, current)
-                    return _finish(current, resp, body, truncated, hop)
-
-        current = _next_hop(current, location)
-        log.info("safe_http_redirect hop=%d to=%s", hop + 1, current)
-
-    raise BlockedURLError(f"Too many redirects (> {max_redirects}) starting at {url}")
-
-
 async def safe_get_async(
     url: str,
     *,
@@ -124,10 +101,26 @@ async def safe_get_async(
     max_bytes: int = MAX_RESPONSE_BYTES,
     max_redirects: int = MAX_REDIRECTS,
 ) -> SafeResponse:
-    """Async guarded GET. Raises ``BlockedURLError`` for unsafe targets."""
+    """Guarded GET. Raises ``BlockedURLError`` for unsafe targets.
+
+    ``timeout`` is the budget for the whole fetch, redirects and headers
+    included; a per-read timeout alone lets a server drip bytes for hours.
+    """
+    try:
+        return await asyncio.wait_for(
+            _follow(url, headers, timeout, max_bytes, max_redirects), timeout
+        )
+    except asyncio.TimeoutError as exc:
+        raise httpx.ReadTimeout("fetch exceeded its total time budget") from exc
+
+
+async def _follow(
+    url: str, headers: dict[str, str] | None, timeout: float, max_bytes: int, max_redirects: int
+) -> SafeResponse:
     current = url
     for hop in range(max_redirects + 1):
-        connect_url, req_headers, extensions = _prepare(current, headers)
+        # DNS resolution blocks, so keep it off the event loop.
+        connect_url, req_headers, extensions = await asyncio.to_thread(_prepare, current, headers)
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             async with client.stream(
                 "GET", connect_url, headers=req_headers, extensions=extensions
@@ -138,7 +131,7 @@ async def safe_get_async(
                     else None
                 )
                 if location is None:
-                    body, truncated = await _read_capped_async(resp, max_bytes, current)
+                    body, truncated = await _read_capped(resp, max_bytes, current)
                     return _finish(current, resp, body, truncated, hop)
 
         current = _next_hop(current, location)
@@ -153,20 +146,7 @@ def _truncate(chunks: list[bytes], total: int, chunk: bytes, max_bytes: int) -> 
         chunks.append(chunk[:keep])
 
 
-def _read_capped(resp: httpx.Response, max_bytes: int, url: str) -> tuple[bytes, bool]:
-    chunks: list[bytes] = []
-    total = 0
-    for chunk in resp.iter_bytes():
-        total += len(chunk)
-        if total > max_bytes:
-            _truncate(chunks, total, chunk, max_bytes)
-            log.warning("safe_http_truncated url=%s limit=%d", url, max_bytes)
-            return b"".join(chunks), True
-        chunks.append(chunk)
-    return b"".join(chunks), False
-
-
-async def _read_capped_async(resp: httpx.Response, max_bytes: int, url: str) -> tuple[bytes, bool]:
+async def _read_capped(resp: httpx.Response, max_bytes: int, url: str) -> tuple[bytes, bool]:
     chunks: list[bytes] = []
     total = 0
     async for chunk in resp.aiter_bytes():

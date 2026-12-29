@@ -1,15 +1,8 @@
 FROM node:20-slim
 
-RUN apt-get update && apt-get install -y \
-    curl \
-    libnss3 \
-    libatk-bridge2.0-0 \
-    libdrm2 \
-    libxkbcommon0 \
-    libgbm1 \
-    libasound2 \
-    libxshmfence1 \
-    --no-install-recommends \
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
 RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
@@ -18,12 +11,11 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 
-# Install Chromium via playwright
-RUN npx playwright install --with-deps chromium 2>/dev/null || true
+# Chromium plus its system libraries, in a path the unprivileged user can read.
+RUN npx playwright-core install --with-deps chromium && rm -rf /var/lib/apt/lists/*
 
 COPY index.js .
 
-RUN chown -R appuser:appgroup /app
 USER appuser
 
 EXPOSE 3000
