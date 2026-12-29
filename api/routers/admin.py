@@ -1,6 +1,7 @@
 """Admin dashboard — queue monitoring and API key management.
 
-Protected by ADMIN_KEY cookie. Set ADMIN_KEY env var to enable.
+Set ADMIN_KEY (12+ characters) to enable it. Signing in creates a server-side
+session in Redis; the cookie holds a random token, never the admin key.
 """
 
 from __future__ import annotations
@@ -15,11 +16,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,11 +41,64 @@ templates = Jinja2Templates(directory=str(_TEMPLATE_DIR))
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 
-def _is_authenticated(request: Request) -> bool:
+# Values published in this repository's examples; anyone can read them.
+_PUBLISHED_KEYS = {"changeme_set_a_strong_admin_key", "change_me_to_a_strong_password"}
+_MIN_KEY_LENGTH = 12
+_SESSION_SECONDS = 86400 * 7
+_LOGIN_ATTEMPTS = 5
+_LOGIN_WINDOW_SECONDS = 300
+WORKER_HEALTH_KEY = "arq:queue:health-check"  # written by the arq worker
+_COOKIE = "admin_session"
+
+
+def admin_key_problem() -> str | None:
+    """Why the dashboard is disabled, or None when ADMIN_KEY is usable."""
     if not ADMIN_KEY:
+        return "ADMIN_KEY is not set."
+    if ADMIN_KEY in _PUBLISHED_KEYS:
+        return "ADMIN_KEY is still an example value from the documentation."
+    if len(ADMIN_KEY) < _MIN_KEY_LENGTH:
+        return f"ADMIN_KEY must be at least {_MIN_KEY_LENGTH} characters."
+    return None
+
+
+def _session_key(token: str) -> str:
+    return "admin_session:" + hashlib.sha256(token.encode()).hexdigest()
+
+
+def _key_fingerprint() -> str:
+    # Stored with each session, so changing ADMIN_KEY signs everyone out.
+    return hashlib.sha256(ADMIN_KEY.encode()).hexdigest()
+
+
+async def _is_authenticated(request: Request) -> bool:
+    token = request.cookies.get(_COOKIE, "")
+    if not token or admin_key_problem():
         return False
-    session_val = request.cookies.get("admin_session", "")
-    return hmac.compare_digest(session_val, ADMIN_KEY)
+    return await get_redis_pool().get(_session_key(token)) == _key_fingerprint()
+
+
+def _check_origin(request: Request) -> None:
+    """SameSite=Strict still allows other ports and subdomains of the same site."""
+    origin = request.headers.get("origin")
+    if origin and urlsplit(origin).netloc != request.headers.get("host"):
+        raise HTTPException(status_code=403, detail="Cross-origin request refused")
+
+
+async def require_admin(request: Request) -> None:
+    if request.method not in ("GET", "HEAD"):
+        _check_origin(request)
+    if not await _is_authenticated(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _login_page(request: Request, error: str = "", status_code: int = 200) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request,
+        "admin/login.html",
+        {"error": error, "disabled": admin_key_problem()},
+        status_code=status_code,
+    )
 
 
 def _format_bytes(n: int) -> str:
@@ -62,34 +117,53 @@ def _format_bytes(n: int) -> str:
 
 @router.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request):
-    if _is_authenticated(request):
+    if await _is_authenticated(request):
         return RedirectResponse("/admin", status_code=302)
-    return templates.TemplateResponse("admin/login.html", {"request": request})
+    return _login_page(request)
 
 
 @router.post("/login")
 async def login_submit(request: Request, admin_key: str = Form(...)):
-    if not ADMIN_KEY or not hmac.compare_digest(admin_key, ADMIN_KEY):
-        return templates.TemplateResponse(
-            "admin/login.html",
-            {"request": request, "error": "Invalid admin key."},
-            status_code=401,
-        )
-    resp = RedirectResponse("/admin", status_code=302)
+    _check_origin(request)
+    if admin_key_problem():
+        return _login_page(request, status_code=503)
+
+    redis = get_redis_pool()
+    client_ip = request.client.host if request.client else "unknown"
+    attempts_key = f"admin_login:{client_ip}"
+    attempts = await redis.incr(attempts_key)
+    if attempts == 1:
+        await redis.expire(attempts_key, _LOGIN_WINDOW_SECONDS)
+    if attempts > _LOGIN_ATTEMPTS:
+        log.warning("admin_login_throttled ip=%s", client_ip)
+        return _login_page(request, "Too many attempts. Wait five minutes and try again.", 429)
+
+    if not hmac.compare_digest(admin_key.encode(), ADMIN_KEY.encode()):
+        log.warning("admin_login_failed ip=%s", client_ip)
+        return _login_page(request, "That admin key is not correct.", 401)
+
+    await redis.delete(attempts_key)
+    token = secrets.token_urlsafe(32)
+    await redis.setex(_session_key(token), _SESSION_SECONDS, _key_fingerprint())
+    resp = RedirectResponse("/admin", status_code=303)
     resp.set_cookie(
-        "admin_session",
-        value=ADMIN_KEY,
+        _COOKIE,
+        value=token,
         httponly=True,
         samesite="strict",
-        max_age=86400 * 7,
+        secure=request.url.scheme == "https" or os.environ.get("ADMIN_COOKIE_SECURE") == "1",
+        max_age=_SESSION_SECONDS,
     )
     return resp
 
 
 @router.get("/logout")
-async def logout():
+async def logout(request: Request):
+    token = request.cookies.get(_COOKIE)
+    if token:
+        await get_redis_pool().delete(_session_key(token))
     resp = RedirectResponse("/admin/login", status_code=302)
-    resp.delete_cookie("admin_session")
+    resp.delete_cookie(_COOKIE)
     return resp
 
 
@@ -99,23 +173,19 @@ async def logout():
 
 @router.get("", response_class=HTMLResponse)
 async def dashboard(request: Request):
-    if not _is_authenticated(request):
+    if not await _is_authenticated(request):
         return RedirectResponse("/admin/login", status_code=302)
-    return templates.TemplateResponse("admin/dashboard.html", {"request": request})
+    return templates.TemplateResponse(request, "admin/dashboard.html", {})
 
 
 # ---------------------------------------------------------------------------
 # JSON API — used by dashboard polling JS
 # ---------------------------------------------------------------------------
 
-@router.get("/api/stats")
+@router.get("/api/stats", dependencies=[Depends(require_admin)])
 async def api_stats(
-    request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
-    if not _is_authenticated(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
     now = datetime.now(tz=timezone.utc)
     cutoff_24h = now - timedelta(hours=24)
 
@@ -139,14 +209,10 @@ async def api_stats(
     except Exception:
         pass
 
-    # Worker count — arq workers write heartbeat keys (use SCAN to avoid O(N) KEYS)
+    # arq workers share one heartbeat key, so this says "alive", not how many.
     worker_count = 0
     try:
-        r = get_redis_pool()
-        count = 0
-        async for _ in r.scan_iter("arq:health-check:*"):
-            count += 1
-        worker_count = count
+        worker_count = int(await get_redis_pool().exists(WORKER_HEALTH_KEY))
     except Exception:
         pass
 
@@ -225,14 +291,10 @@ async def api_stats(
     })
 
 
-@router.get("/api/jobs")
+@router.get("/api/jobs", dependencies=[Depends(require_admin)])
 async def api_jobs(
-    request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
-    if not _is_authenticated(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
     result = await session.execute(
         select(Job).order_by(Job.created_at.desc()).limit(20)
     )
@@ -259,14 +321,10 @@ async def api_jobs(
     return JSONResponse(rows)
 
 
-@router.get("/api/keys")
+@router.get("/api/keys", dependencies=[Depends(require_admin)])
 async def api_keys_list(
-    request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
-    if not _is_authenticated(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
     result = await session.execute(
         select(ApiKey)
         .where(ApiKey.is_active.is_(True))
@@ -288,19 +346,15 @@ async def api_keys_list(
 
 
 class CreateKeyRequest(BaseModel):
-    name: str = ""
+    name: str = Field(default="", max_length=255)
     rate_limit_per_minute: int = 60
 
 
-@router.post("/api/keys")
+@router.post("/api/keys", dependencies=[Depends(require_admin)])
 async def api_keys_create(
-    request: Request,
     body: CreateKeyRequest,
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
-    if not _is_authenticated(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
     raw_key = "sf_" + secrets.token_hex(32)
     key_hash = hash_key(raw_key)
 
@@ -324,15 +378,11 @@ async def api_keys_create(
     )
 
 
-@router.delete("/api/keys/{key_id}")
+@router.delete("/api/keys/{key_id}", dependencies=[Depends(require_admin)])
 async def api_keys_revoke(
     key_id: uuid.UUID,
-    request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
-    if not _is_authenticated(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
     result = await session.execute(select(ApiKey).where(ApiKey.id == key_id))
     key = result.scalar_one_or_none()
 

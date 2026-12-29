@@ -12,13 +12,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import structlog
-import asyncpg
-import redis.asyncio as aioredis
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_fastapi_instrumentator import Instrumentator
+from sqlalchemy import text
 
+from api import logredact
+from api.bodylimit import LimitBody
 from api.db.session import engine
 from api.deps import get_redis_pool
 from api.routers import scrape, crawl, map as map_router, extract, batch, jobs
@@ -37,16 +39,23 @@ structlog.configure(
     logger_factory=structlog.PrintLoggerFactory(),
 )
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper())
+logredact.install()
 log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logredact.install()  # uvicorn may have added handlers since import
     log.info("startup: initializing connections")
+    if problem := admin.admin_key_problem():
+        log.warning("startup: admin dashboard disabled: %s", problem)
+    secret = os.environ.get("KEY_HASH_SECRET", "")
+    if not secret or secret.startswith("changeme"):
+        log.warning("startup: KEY_HASH_SECRET is missing or still the example value")
     # Warm up DB pool by running a simple query
     try:
         async with engine.connect() as conn:
-            await conn.execute(__import__("sqlalchemy").text("SELECT 1"))
+            await conn.execute(text("SELECT 1"))
         log.info("startup: database pool ready")
     except Exception as exc:
         log.error("startup: database connection failed: %s", exc)
@@ -74,6 +83,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(LimitBody)
+
 # CORS
 app.add_middleware(
     CORSMiddleware,
@@ -81,6 +92,27 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+_ADMIN_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+}
+
+
+@app.middleware("http")
+async def admin_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith(("/admin", "/static")):
+        response.headers.update(_ADMIN_HEADERS)
+        if request.url.path.startswith("/admin"):
+            response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 # Prometheus metrics
 Instrumentator().instrument(app).expose(app, endpoint="/metrics")
@@ -111,7 +143,7 @@ async def ready():
 
     try:
         async with engine.connect() as conn:
-            await conn.execute(__import__("sqlalchemy").text("SELECT 1"))
+            await conn.execute(text("SELECT 1"))
     except Exception:
         errors["database"] = "unavailable"
 
@@ -122,7 +154,6 @@ async def ready():
         errors["redis"] = "unavailable"
 
     if errors:
-        from fastapi.responses import JSONResponse
         return JSONResponse(
             status_code=503,
             content={"status": "not_ready", "errors": errors},

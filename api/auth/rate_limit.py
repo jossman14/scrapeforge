@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+import uuid
 
 from fastapi import Depends, HTTPException, status
 from redis.asyncio import Redis
@@ -22,18 +23,22 @@ log = logging.getLogger(__name__)
 
 _WINDOW_SECONDS = 60
 
-# Atomic sliding-window check: prune, add, count, get oldest entry timestamp.
-# Returns [count_after_add, oldest_score_or_empty_string]
+# Atomic sliding-window check: prune, then record the request only if it is
+# allowed, so a client that keeps hammering is not locked out forever.
+# Returns [count_including_this_request, oldest_score]
 _RATE_LIMIT_LUA = """
 local key = KEYS[1]
 local now = tonumber(ARGV[1])
 local window_start = tonumber(ARGV[2])
 local expire_ttl = tonumber(ARGV[3])
+local limit = tonumber(ARGV[4])
 
 redis.call('ZREMRANGEBYSCORE', key, 0, window_start)
-redis.call('ZADD', key, now, tostring(now))
-local count = redis.call('ZCARD', key)
-redis.call('EXPIRE', key, expire_ttl)
+local count = redis.call('ZCARD', key) + 1
+if count <= limit then
+  redis.call('ZADD', key, now, ARGV[5])
+  redis.call('EXPIRE', key, expire_ttl)
+end
 
 local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
 local oldest_score = oldest[2] or tostring(now)
@@ -49,6 +54,7 @@ async def check_rate_limit(
     """Enforce sliding-window rate limit; raises 429 if exceeded."""
     rk = f"ratelimit:{api_key.id}"
     now = time.time()
+    limit = api_key.rate_limit_per_minute
     window_start = now - _WINDOW_SECONDS
 
     results = await redis.eval(
@@ -58,10 +64,11 @@ async def check_rate_limit(
         str(now),
         str(window_start),
         str(_WINDOW_SECONDS * 2),
+        str(limit),
+        uuid.uuid4().hex,
     )
 
     count = int(results[0])
-    limit = api_key.rate_limit_per_minute
 
     if count > limit:
         # Calculate accurate retry-after: when the oldest entry in the window expires
