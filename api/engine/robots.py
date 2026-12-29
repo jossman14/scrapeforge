@@ -1,8 +1,8 @@
 """robots.txt compliance checker with Redis caching (1h TTL).
 
 Fetches and parses robots.txt per domain; results are cached in Redis to
-avoid repeated fetches on every scrape request. As in RFC 9309, a server error
-while fetching robots.txt means "do not crawl" (re-checked after a minute),
+avoid repeated fetches on every scrape request. As in RFC 9309, a server or network
+error while fetching robots.txt means "do not crawl" (re-checked after a minute),
 while a missing file means everything is allowed.
 """
 
@@ -12,6 +12,7 @@ import logging
 import urllib.robotparser
 from urllib.parse import urlparse
 
+import httpx
 import redis.asyncio as aioredis
 
 from api.engine.fetch import USER_AGENT
@@ -75,6 +76,9 @@ async def _fetch_robots(url: str) -> str:
             return resp.text
         if resp.status_code >= 500:
             return _DISALLOW_ALL
+    except httpx.TransportError as exc:  # unreachable, not missing (RFC 9309)
+        log.info("robots_unreachable url=%s error=%s", robots_url, exc)
+        return _DISALLOW_ALL
     except Exception as exc:
         log.debug("robots_fetch_error url=%s error=%s", robots_url, exc)
     return ""

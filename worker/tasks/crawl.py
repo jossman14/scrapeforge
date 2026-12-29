@@ -18,7 +18,7 @@ from api.engine.convert import extract_links, html_to_markdown
 from api.engine.fetch import FetchOptions, fetch_with_fallback
 from api.engine.robots import is_allowed
 from api.engine.url_validator import validate_url
-from worker.tasks.common import TIMED_OUT, set_status
+from worker.tasks.common import TIMED_OUT, discard_previous_attempt, set_status
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +62,7 @@ async def task_crawl(ctx: dict, job_id: str) -> None:
     base_domain = urlparse(url).netloc
 
     try:
+        await discard_previous_attempt(session, key)
         await _enqueue(session, key, url, 0)
         await session.commit()
 

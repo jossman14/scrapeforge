@@ -13,7 +13,7 @@ from api.engine.cache import get_cached, set_cached, variant_of
 from api.engine.convert import build_formats
 from api.engine.fetch import FetchOptions, fetch_with_fallback
 from api.engine.robots import is_allowed
-from worker.tasks.common import TIMED_OUT, set_status
+from worker.tasks.common import TIMED_OUT, discard_previous_attempt, set_status
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ async def task_batch(ctx: dict, job_id: str) -> None:
     key = job.id
     options = job.options or {}
     await set_status(session, key, "running")
+    await discard_previous_attempt(session, key)
 
     urls: list[str] = options.get("urls", [])
     formats = {f.lower() for f in options.get("formats", ["markdown"])}

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import httpx
+
 from api.engine import fetch, robots
 
 from .conftest import ARTICLE
@@ -41,3 +43,14 @@ async def test_short_page_is_not_lost_when_later_tiers_fail(sites):
     public, _ = sites
     result = await fetch.fetch_with_fallback(public.page("/short", "<html><body>OK</body></html>"))
     assert "OK" in result.html and result.status_code == 200
+
+
+async def test_robots_unreachable_over_the_network_means_disallow(redis, monkeypatch):
+    """RFC 9309: unreachable is not the same as missing."""
+    from api.engine import robots
+
+    async def down(*args, **kwargs):
+        raise httpx.ConnectTimeout("no answer")
+
+    monkeypatch.setattr(robots, "safe_get_async", down)
+    assert not await robots.is_allowed("http://down.test/page", redis)

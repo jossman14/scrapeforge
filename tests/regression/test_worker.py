@@ -119,3 +119,26 @@ def test_worker_does_not_import_the_web_framework():
     """The worker image installs worker/requirements.txt, which has no FastAPI."""
     code = "import worker.main, sys; assert 'fastapi' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("job_type", ["crawl", "batch"])
+async def test_a_retried_job_does_not_duplicate_results(db, redis, sites, job_type):
+    """arq re-runs a job that was cancelled by a worker shutdown."""
+    from worker import main
+
+    public, _ = sites
+    url = public.page("/", ARTICLE)
+    job, _ = await run_task(db, redis, job_type, url, {"urls": [url]})
+
+    base: dict = {}
+    await main.startup(base)
+    ctx = dict(base)
+    await WorkerSettings.on_job_start(ctx)
+    await getattr(main, f"task_{job_type}")(ctx, str(job.id))
+    await WorkerSettings.on_job_end(ctx)
+    await main.shutdown(base)
+
+    await db.refresh(job)
+    rows = (await db.execute(select(JobResult).where(JobResult.job_id == job.id))).scalars().all()
+    assert job.status == "completed", job.error_message
+    assert len(rows) == 1
