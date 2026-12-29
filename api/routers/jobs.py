@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from api.auth.api_key import require_api_key
-from api.db.models import ApiKey, Job, JobResult
+from api.db.models import ApiKey, Job
 from api.db.session import get_session
 
 log = logging.getLogger(__name__)
@@ -25,6 +25,7 @@ class JobResultOut(BaseModel):
     status_code: int | None = None
     markdown: str | None = None
     html: str | None = None
+    raw_html: str | None = None
     links: list[str] | None = None
     fetch_strategy: str | None = None
     extracted_data: dict | None = None
@@ -62,6 +63,7 @@ async def get_job(
             "status_code": r.status_code,
             "markdown": r.markdown,
             "html": r.html,
+            "raw_html": r.raw_html,
             "links": links,
             "fetch_strategy": r.fetch_strategy,
             "extracted_data": r.extracted_data,
