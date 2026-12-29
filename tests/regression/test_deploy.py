@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from sqlalchemy import text
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
@@ -44,16 +45,20 @@ def test_renderer_image_can_be_built_reproducibly():
     assert "PLAYWRIGHT_BROWSERS_PATH" in dockerfile and "|| true" not in dockerfile
 
 
-def test_container_migration_command_works_with_a_hostname():
+async def test_container_migration_command_works_on_an_empty_database():
     """The api image used to run alembic from api/, where api/queue shadows stdlib queue."""
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
         pytest.skip("set TEST_DATABASE_URL")
+    from api.db.models import Base
+    from api.db.session import engine
+
+    async with engine.begin() as conn:  # start empty, as a new install does
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
     cmd = (ROOT / "api" / "Dockerfile").read_text().rsplit('CMD ["sh", "-c", "', 1)[1]
     migrate = cmd.split(" && exec ")[0].split(" && python -m uvicorn")[0]
     migrate = migrate.replace("/app", str(ROOT)).replace("python -m", f"{sys.executable} -m")
     env = {**os.environ, "PYTHONPATH": str(ROOT), "DATABASE_URL": url.replace("127.0.0.1", "localhost")}
-    scratch = url.rsplit("/", 1)[0] + "/postgres"
-    assert scratch
     done = subprocess.run(["sh", "-c", migrate], env=env, capture_output=True, text=True, timeout=90)
     assert done.returncode == 0, re.sub(r"://[^@]+@", "://***@", done.stderr[-800:])
