@@ -35,6 +35,9 @@ _ALLOWED_SCHEMES = ("http", "https")
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
+# IPv6 ranges that carry an IPv4 address a gateway will actually connect to.
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
 # Hostnames that must never be fetched even if DNS says otherwise.
 _BLOCKED_HOSTS: set[str] = {
     "metadata.google.internal",
@@ -83,10 +86,13 @@ def is_blocked_ip(addr: str) -> bool:
         log.warning("ssrf_block unparseable_address=%r", addr)
         return True
 
-    # ::ffff:10.0.0.1 must be judged as 10.0.0.1, not as an IPv6 address.
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        ip = mapped
+    # ::ffff:10.0.0.1 (and its 6to4 / NAT64 forms) must be judged as 10.0.0.1.
+    if ip.version == 6:
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if embedded is None and ip in _NAT64:
+            embedded = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+        if embedded is not None:
+            ip = embedded
 
     if (
         ip.is_private
@@ -95,17 +101,13 @@ def is_blocked_ip(addr: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
         or ip.is_multicast
+        or getattr(ip, "is_site_local", False)  # fec0::/10, which is_global accepts
     ):
         return True
 
     # Belt and braces: catches ranges the flags above miss, e.g. CGNAT
     # 100.64.0.0/10 (is_private is False for it on some Python versions).
     return not ip.is_global
-
-
-# Backwards-compatible alias (previously the only helper in this module).
-def _is_private_ip(addr: str) -> bool:
-    return is_blocked_ip(addr)
 
 
 def _blocked_hostname(hostname: str) -> bool:
@@ -155,8 +157,10 @@ def validate_url_sync(url: str) -> ValidatedTarget:
         resolved_ip = sockaddr[0]
         if is_blocked_ip(resolved_ip):
             log.warning("ssrf_block hostname=%s resolved=%s url=%s", hostname, resolved_ip, url)
+            # The address itself stays in the log: echoing it would let an API
+            # user map internal DNS.
             raise BlockedURLError(
-                f"URL resolves to a private or reserved IP address '{resolved_ip}', "
+                f"Host '{hostname}' resolves to a private or reserved IP address, "
                 "which is not allowed."
             )
         if pinned is None:

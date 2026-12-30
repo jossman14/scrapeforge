@@ -14,8 +14,6 @@ NOTE: This test only works when fetch.py imports are available and the
 
 from __future__ import annotations
 
-import asyncio
-import logging
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -86,7 +84,7 @@ async def test_fallback_chain_all_three_tiers_exercised():
       static (empty) → stealthy (blocked) → playwright (success)
     using mocked tier functions to avoid real network access.
     """
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import patch
 
     rich_html = "<html><body>" + "Z" * 500 + "</body></html>"
 
@@ -131,7 +129,7 @@ async def test_fallback_chain_all_three_tiers_exercised():
 @pytest.mark.asyncio
 async def test_fallback_chain_stops_at_tier_1():
     """If static returns rich content, stealthy and playwright must NOT be called."""
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import patch
 
     rich_html = "<html><body>" + "X" * 500 + "</body></html>"
     static_ok = FetchResult(html=rich_html, status_code=200)

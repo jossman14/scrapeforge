@@ -24,5 +24,5 @@ EXPOSE 3002
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=5 \
   CMD curl -f http://localhost:3002/health || exit 1
 
-# Run alembic migrations then start the server
-CMD ["sh", "-c", "cd /app/api && python -m alembic upgrade head && cd /app && python -m uvicorn api.main:app --host 0.0.0.0 --port 3002 --workers 2"]
+# Run alembic from /app: inside api/ the local "queue" package shadows the stdlib one.
+CMD ["sh", "-c", "cd /app && python -m alembic -c api/alembic.ini upgrade head && exec python -m uvicorn api.main:app --host 0.0.0.0 --port 3002 --workers 2"]

@@ -6,8 +6,8 @@ No job queue for single-URL scrapes — response is immediate.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import AnyHttpUrl, BaseModel, Field
@@ -17,8 +17,8 @@ from api.auth.rate_limit import check_rate_limit
 from api.db.models import ApiKey, JobResult, Job
 from api.db.session import get_session
 from api.deps import get_redis
-from api.engine.cache import get_cached, set_cached
-from api.engine.convert import extract_links, html_to_markdown
+from api.engine.cache import get_cached, set_cached, variant_of
+from api.engine.convert import build_formats
 from api.engine.fetch import FetchOptions, fetch_with_fallback
 from api.engine.robots import is_allowed
 from api.engine.url_validator import validate_url
@@ -27,6 +27,8 @@ import redis.asyncio as aioredis
 
 log = logging.getLogger(__name__)
 
+_MAX_CACHE_TTL = 30 * 86400
+
 router = APIRouter(prefix="/v1", tags=["scrape"])
 
 
@@ -34,7 +36,8 @@ class ScrapeRequest(BaseModel):
     url: AnyHttpUrl
     formats: list[str] = Field(
         default=["markdown"],
-        description="Output formats: markdown, html, rawHtml, links, screenshot, json",
+        max_length=10,
+        description="Output formats: markdown, html, rawHtml, links, screenshot (always null)",
     )
     only_main_content: bool = Field(default=True, alias="onlyMainContent")
     wait_for: int = Field(default=0, alias="waitFor", ge=0, le=30000)
@@ -63,15 +66,9 @@ async def scrape(
     try:
         await validate_url(url)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
-    # Cache check
-    if body.cache_ttl > 0:
-        cached = await get_cached(url, redis)
-        if cached is not None:
-            return ScrapeResponse(success=True, data=cached, meta={"cached": True})
-
-    # robots.txt check
+    # robots.txt first: a cached copy must not bypass it.
     if body.respect_robots_txt:
         allowed = await is_allowed(url, redis)
         if not allowed:
@@ -80,9 +77,20 @@ async def scrape(
                 detail=f"URL blocked by robots.txt: {url}",
             )
 
+    formats = {f.lower() for f in body.formats}
+    variant = variant_of(formats, body.only_main_content, body.wait_for)
+    if body.cache_ttl > 0:
+        cached = await get_cached(url, redis, variant)
+        if cached is not None:
+            meta = {"cached": True, "url": url, **cached.pop("_meta", {})}
+            return ScrapeResponse(success=True, data=cached, meta=meta)
+
     # Fetch
     opts = FetchOptions(wait_for=body.wait_for, timeout=body.timeout)
     result = await fetch_with_fallback(url, opts)
+
+    if result.fetch_strategy == "blocked":
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=result.error)
 
     if not result.html and result.error:
         raise HTTPException(
@@ -90,32 +98,18 @@ async def scrape(
             detail=f"Failed to fetch URL: {result.error}",
         )
 
-    # Build response data from requested formats
     data: dict = {"url": url, "fetch_strategy": result.fetch_strategy}
+    data.update(
+        await asyncio.to_thread(build_formats, result.html, url, formats, body.only_main_content)
+    )
+    meta = {"statusCode": result.status_code, "fetchStrategy": result.fetch_strategy}
 
-    formats = {f.lower() for f in body.formats}
-
-    if "markdown" in formats:
-        data["markdown"] = html_to_markdown(result.html, url, body.only_main_content)
-
-    if "html" in formats:
-        data["html"] = html_to_markdown(result.html, url, only_main_content=False)
-
-    if "rawhtml" in formats or "rawHtml" in formats:
-        data["rawHtml"] = result.html
-
-    if "links" in formats:
-        data["links"] = extract_links(result.html, url)
-
-    if "screenshot" in formats:
-        data["screenshot"] = None  # screenshots only available via Playwright job
-
-    # Persist result and cache
+    # Persist result and cache (error pages are not worth replaying)
     await _persist_result(session, url, result, data, api_key)
-    if body.cache_ttl > 0:
-        await set_cached(url, data, redis, ttl=body.cache_ttl)
+    if body.cache_ttl > 0 and result.status_code < 400:
+        await set_cached(url, {**data, "_meta": meta}, redis, ttl=min(body.cache_ttl, _MAX_CACHE_TTL), variant=variant)
 
-    return ScrapeResponse(success=True, data=data, meta={"cached": False})
+    return ScrapeResponse(success=True, data=data, meta={"cached": False, "url": url, **meta})
 
 
 async def _persist_result(session, url, fetch_result, data, api_key):

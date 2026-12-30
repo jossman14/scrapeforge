@@ -10,7 +10,7 @@ build:
 	docker compose build --no-cache
 
 migrate:
-	docker compose run --rm api sh -c "cd /app/api && python -m alembic upgrade head"
+	docker compose run --rm api python -m alembic -c api/alembic.ini upgrade head
 
 test-unit:
 	pytest tests/unit/ -v -m unit

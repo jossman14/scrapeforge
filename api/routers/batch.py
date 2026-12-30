@@ -25,8 +25,9 @@ router = APIRouter(prefix="/v1/batch", tags=["batch"])
 
 class BatchScrapeRequest(BaseModel):
     urls: list[AnyHttpUrl] = Field(..., min_length=1, max_length=100)
-    formats: list[str] = Field(default=["markdown"])
+    formats: list[str] = Field(default=["markdown"], max_length=10)
     only_main_content: bool = Field(default=True, alias="onlyMainContent")
+    respect_robots_txt: bool = Field(default=True, alias="respectRobotsTxt")
 
     model_config = {"populate_by_name": True}
 
@@ -52,11 +53,12 @@ async def batch_scrape(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"Invalid URL '{u}': {exc}",
-            )
+            ) from exc
     options = {
         "urls": urls,
         "formats": body.formats,
         "only_main_content": body.only_main_content,
+        "respect_robots_txt": body.respect_robots_txt,
     }
     job = await enqueue_job(
         job_type="batch",

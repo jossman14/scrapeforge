@@ -36,6 +36,11 @@ _bearer = HTTPBearer(auto_error=False)
 
 # Server-side secret for HMAC. Must be set in production; fails loudly if missing.
 _KEY_HASH_SECRET = os.environ.get("KEY_HASH_SECRET", "")
+_background: set[asyncio.Task] = set()  # keeps fire-and-forget tasks alive
+
+
+def _hmac(secret: str, raw_key: str) -> str:
+    return hmac.new(secret.encode(), raw_key.encode(), hashlib.sha256).hexdigest()
 
 
 def hash_key(raw_key: str) -> str:
@@ -46,11 +51,14 @@ def hash_key(raw_key: str) -> str:
     """
     if not _KEY_HASH_SECRET:
         log.error("KEY_HASH_SECRET is not set — API key hashing is insecure")
-    return hmac.new(
-        _KEY_HASH_SECRET.encode() or b"",
-        raw_key.encode(),
-        hashlib.sha256,
-    ).hexdigest()
+    return _hmac(_KEY_HASH_SECRET, raw_key)
+
+
+async def _find(session: AsyncSession, key_hash: str) -> ApiKey | None:
+    result = await session.execute(
+        select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.is_active.is_(True))
+    )
+    return result.scalar_one_or_none()
 
 
 async def _update_last_used(api_key_id: UUID) -> None:
@@ -80,12 +88,16 @@ async def require_api_key(
         )
 
     raw_key = credentials.credentials
-    key_hash = hash_key(raw_key)
+    api_key = await _find(session, hash_key(raw_key))
 
-    result = await session.execute(
-        select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.is_active.is_(True))
-    )
-    api_key = result.scalar_one_or_none()
+    if api_key is None and _KEY_HASH_SECRET:
+        # Older compose files never passed KEY_HASH_SECRET into the container, so
+        # keys created there were hashed with an empty one. Upgrade them on use.
+        api_key = await _find(session, _hmac("", raw_key))
+        if api_key is not None:
+            api_key.key_hash = hash_key(raw_key)
+            await session.commit()
+            log.info("api_key_rehashed key_id=%s", api_key.id)
 
     if api_key is None:
         log.warning("invalid_api_key attempt from %s", request.client and request.client.host)
@@ -95,6 +107,8 @@ async def require_api_key(
         )
 
     # Fire-and-forget: update last_used_at without blocking the request
-    asyncio.create_task(_update_last_used(api_key.id))
+    task = asyncio.create_task(_update_last_used(api_key.id))
+    _background.add(task)
+    task.add_done_callback(_background.discard)
 
     return api_key

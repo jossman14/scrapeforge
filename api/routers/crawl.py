@@ -27,8 +27,8 @@ class CrawlRequest(BaseModel):
     url: AnyHttpUrl
     max_depth: int = Field(default=3, alias="maxDepth", ge=1, le=10)
     limit: int = Field(default=100, ge=1, le=1000)
-    include_paths: list[str] = Field(default=[], alias="includePaths")
-    exclude_paths: list[str] = Field(default=[], alias="excludePaths")
+    include_paths: list[str] = Field(default=[], alias="includePaths", max_length=100)
+    exclude_paths: list[str] = Field(default=[], alias="excludePaths", max_length=100)
     allow_external: bool = Field(default=False, alias="allowExternal")
     respect_robots_txt: bool = Field(default=True, alias="respectRobotsTxt")
 
@@ -50,7 +50,7 @@ async def crawl(
     try:
         await validate_url(str(body.url))
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
     options = {
         "max_depth": body.max_depth,

@@ -7,7 +7,7 @@ The Lua script is not executed — we simulate its return values directly.
 from __future__ import annotations
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock
 import uuid
 
 from fastapi import HTTPException
@@ -18,11 +18,7 @@ from api.db.models import ApiKey
 
 def _make_api_key(rate_limit: int = 60) -> ApiKey:
     """Build a minimal ApiKey ORM object without touching the DB."""
-    key = ApiKey.__new__(ApiKey)
-    key.id = uuid.uuid4()
-    key.rate_limit_per_minute = rate_limit
-    key.is_active = True
-    return key
+    return ApiKey(id=uuid.uuid4(), rate_limit_per_minute=rate_limit, is_active=True)
 
 
 def _make_redis(count: int, oldest_score: float = None):

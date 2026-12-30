@@ -1,183 +1,133 @@
 # ScrapeForge
 
-Self-hosted web data API powered by [Scrapling](https://github.com/D4Vinci/Scrapling). Drop-in replacement for Firecrawl OSS — one `docker compose up` on a 4 GB VPS and you have a production scraping API.
+API pengambilan data web yang di-host sendiri, dengan bentuk request mirip Firecrawl
+(`/v1/scrape`, `/v1/crawl`, `/v1/map`, `/v1/extract`, `/v1/batch/scrape`). Kompatibilitas
+penuh dengan Firecrawl tidak diuji. Referensi lengkap: [docs/API.md](docs/API.md).
 
-**Total RAM footprint: ≤ 1.5 GB**
-
-## Architecture
+## Arsitektur
 
 ```mermaid
 graph TD
-    Client -->|HTTP :3002| API[API\nFastAPI]
-    API -->|auth + rate limit| Redis[(Redis\n128 MB)]
-    API --> Postgres[(PostgreSQL\n256 MB)]
-    API -->|enqueue jobs| Worker[Worker\narq]
-    Worker --> Redis
+    Client -->|HTTP :3002| API[api: FastAPI + dashboard admin]
+    API --> Redis[(redis: antrean, cache, rate limit, sesi)]
+    API --> Postgres[(postgres: job, hasil, kunci API)]
+    Redis --> Worker[worker: arq]
     Worker --> Postgres
-    Worker -->|POST /render| Playwright[Playwright\nChromium headless\n512 MB]
-    Playwright -->|fetch JS-heavy pages| Web((Internet))
-    API -->|static + stealthy| Web
+    API -->|HTTP statis| Web((Internet publik))
+    Worker -->|HTTP statis| Web
+    API --> Renderer[playwright: Chromium]
+    Worker --> Renderer
+    Renderer --> Egress[egress: proxy penjaga SSRF]
+    Egress --> Web
 ```
 
-### Fetch strategy (Scrapling fallback chain)
+Pengambilan halaman dicoba bertingkat:
 
-```
-Static (Scrapling Fetcher) → Stealthy (StealthyFetcher, Cloudflare bypass) → Playwright (JS SPA)
-```
+1. HTTP biasa (httpx) dengan alamat IP yang sudah divalidasi dan dikunci.
+2. Browser in-process dari Scrapling. **Catatan:** pada instalasi bersih dengan
+   `scrapling==0.2.9` tingkat ini gagal diimpor (modul `browserforge` tidak ikut terpasang),
+   jadi dilewati.
+3. Layanan `playwright`, untuk halaman yang butuh JavaScript. Seluruh lalu lintas browser
+   wajib lewat layanan `egress`; tanpa `EGRESS_PROXY` layanan ini menolak merender (503).
 
-Playwright is only used as a last resort, keeping RAM usage low.
+## Menjalankan dengan Docker Compose
 
----
-
-## System Requirements
-
-| Resource | Minimum |
-|----------|---------|
-| RAM | 4 GB (2 GB usable for host OS + stack) |
-| CPU | 1 vCPU |
-| Disk | 10 GB |
-| Docker | 24+ |
-| Docker Compose | v2 |
-
----
-
-## Quickstart (< 5 minutes)
+Butuh Docker 24+ dan Compose v2.
 
 ```bash
-# 1. Clone
-git clone https://github.com/jossman14/firecrawl.git scrapeforge
+git clone https://github.com/jossman14/scrapeforge.git
 cd scrapeforge
-
-# 2. Configure
 cp .env.example .env
+# isi dua rahasia ini di .env:
+python3 -c "import secrets; print(secrets.token_hex(32))"      # KEY_HASH_SECRET
+python3 -c "import secrets; print(secrets.token_urlsafe(24))"  # ADMIN_KEY
+docker compose up -d --build
+```
 
-# Set a strong API key secret — REQUIRED before creating any API keys
-python3 -c "import secrets; print('KEY_HASH_SECRET=' + secrets.token_hex(32))" >> .env
+Buka `http://localhost:3002/admin`, masuk dengan `ADMIN_KEY`, buat kunci API, lalu:
 
-# Set admin dashboard password
-echo 'ADMIN_KEY=change_me_to_a_strong_password' >> .env
-
-# 3. Start
-make up
-
-# 4. Wait for healthy (takes ~30s on first run for DB init)
-docker compose ps
-
-# 5. Create your first API key via admin dashboard
-open http://localhost:3002/admin    # login with ADMIN_KEY from .env
-# Or use the API directly after creating a key:
-
-# 6. First API call
+```bash
+export SCRAPEFORGE_KEY=sf_kunci_anda
 curl -X POST http://localhost:3002/v1/scrape \
-  -H "Authorization: Bearer sf_<your_key>" \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $SCRAPEFORGE_KEY" -H "Content-Type: application/json" \
   -d '{"url": "https://example.com"}'
 ```
 
----
+Migrasi database dijalankan otomatis saat kontainer `api` mulai (`make migrate` untuk manual).
 
-## Make Commands
+| Layanan | Batas RAM | Port host | Fungsi |
+|---------|-----------|-----------|--------|
+| `api` | 256 MB | 3002 (semua antarmuka) | API, dashboard, `/health`, `/ready`, `/metrics` |
+| `worker` | 256 MB | - | job crawl dan batch |
+| `playwright` | 512 MB | - | render halaman ber-JavaScript |
+| `egress` | 64 MB | - | proxy keluar untuk browser |
+| `redis` | 128 MB | - | antrean, cache, penghitung, sesi |
+| `postgres` | 256 MB | - | job, hasil, kunci API |
 
-| Command | Description |
-|---------|-------------|
-| `make up` | Start all services in background |
-| `make down` | Stop all services |
-| `make test` | Run test suite |
-| `make logs` | Follow all service logs |
-| `make build` | Rebuild all images (no cache) |
+Untuk produksi, letakkan reverse proxy HTTPS di depan port 3002, set `ADMIN_COOKIE_SECURE=1`,
+dan jangan buka `/metrics` serta `/docs` ke publik.
 
----
+## Menjalankan tanpa Docker
 
-## Service Overview
-
-| Service | Image | RAM Limit | Port | Purpose |
-|---------|-------|-----------|------|---------|
-| `api` | scrapeforge-api | 256 MB | 3002 (external) | FastAPI HTTP entry point |
-| `worker` | scrapeforge-worker | 256 MB | — | Async job processor (arq) |
-| `playwright` | scrapeforge-playwright | 512 MB | internal | Headless Chromium for JS-heavy pages |
-| `redis` | redis:7-alpine | 128 MB | internal | Job queue, cache, rate-limit counters |
-| `postgres` | postgres:16-alpine | 256 MB | internal | Jobs, results, API keys, audit log |
-
-**Total: ≤ 1.5 GB RAM**
-
----
-
-## API Endpoints
-
-| Method | Path | Auth | Description |
-|--------|------|------|-------------|
-| POST | `/v1/scrape` | Key | Scrape a single URL (synchronous) |
-| POST | `/v1/crawl` | Key | Recursive crawl from seed URL (async) |
-| POST | `/v1/map` | Key | Discover all URLs on a site |
-| POST | `/v1/extract` | Key | LLM-powered structured data extraction |
-| POST | `/v1/batch/scrape` | Key | Scrape multiple URLs concurrently (async) |
-| GET | `/v1/jobs/{id}` | Key | Get job status + results |
-| GET | `/health` | None | Liveness probe |
-| GET | `/ready` | None | Readiness probe (checks DB + Redis) |
-| GET | `/metrics` | None | Prometheus metrics |
-
-See [`docs/API.md`](docs/API.md) for full request/response schemas and examples.
-
----
-
-## Configuration Reference
-
-All configuration is via environment variables. Copy `.env.example` to `.env` and edit before first run.
-
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `PORT` | No | `3002` | API listen port |
-| `HOST` | No | `0.0.0.0` | API bind address |
-| `REDIS_URL` | Yes | `redis://redis:6379/0` | Redis connection string |
-| `DATABASE_URL` | Yes | `postgresql+asyncpg://...` | PostgreSQL async connection string |
-| `PLAYWRIGHT_URL` | No | `http://playwright:3000/render` | Playwright service endpoint |
-| `KEY_HASH_SECRET` | **Yes** | *(none)* | HMAC-SHA256 secret for API key hashing. Generate: `python3 -c "import secrets; print(secrets.token_hex(32))"`. **Must be set before creating keys.** |
-| `ADMIN_KEY` | **Yes** | *(none)* | Admin dashboard password. Use a strong random string. |
-| `PROXY_SERVER` | No | *(empty)* | HTTP proxy for outbound requests (e.g. `http://proxy:8080`) |
-| `LLM_API_KEY` | No | *(empty)* | OpenAI-compatible API key. Required for `/v1/extract`. |
-| `LLM_BASE_URL` | No | `https://api.openai.com/v1` | LLM API base URL (use Ollama URL for local models) |
-| `LLM_MODEL` | No | `gpt-4o-mini` | Model name for LLM extraction |
-| `LOG_LEVEL` | No | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
-| `WORKERS` | No | `2` | Number of API worker processes |
-
-### Using Ollama for local LLM
+`start.sh` hanya menjalankan API (dipakai dengan pm2; membaca `.env`, port default 4222).
+Job crawl dan batch tetap `queued` sampai worker dijalankan terpisah.
 
 ```bash
-# In .env
-LLM_API_KEY=ollama
-LLM_BASE_URL=http://host.docker.internal:11434/v1
-LLM_MODEL=llama3
+python3.12 -m venv .venv && . .venv/bin/activate
+pip install -r api/requirements.txt -r worker/requirements.txt
+# set DATABASE_URL, REDIS_URL, KEY_HASH_SECRET, ADMIN_KEY (mis. di .env)
+python -m alembic -c api/alembic.ini upgrade head
+./start.sh                                   # API
+python -m arq worker.main.WorkerSettings     # worker (terminal lain, env yang sama)
 ```
 
----
+## Variabel lingkungan
 
-## 10 MVP Features
+| Variabel | Default | Keterangan |
+|----------|---------|------------|
+| `DATABASE_URL` | postgres di compose | `postgresql+asyncpg://...` |
+| `REDIS_URL` | `redis://redis:6379/0` | boleh memuat sandi |
+| `KEY_HASH_SECRET` | kosong | rahasia HMAC untuk hash kunci API. Wajib diisi. Menggantinya membatalkan semua kunci (kunci lama yang di-hash tanpa rahasia di-hash ulang otomatis saat dipakai) |
+| `ADMIN_KEY` | kosong | sandi dashboard, minimal 12 karakter. Kosong atau nilai contoh: dashboard mati |
+| `ADMIN_COOKIE_SECURE` | kosong | `1` bila TLS diakhiri di proxy |
+| `MAX_ACTIVE_JOBS_PER_KEY` | `50` | batas job belum selesai per kunci |
+| `USER_AGENT` | `ScrapeForge/1.0 (+repo)` | identitas ke situs tujuan |
+| `BROWSER_HEADERS` | kosong | `true` untuk header mirip browser (opt-in) |
+| `PER_HOST_CONCURRENCY` | `2` | pengambilan bersamaan per host, per proses |
+| `PLAYWRIGHT_URL` | `http://playwright:3000/render` | layanan render |
+| `EGRESS_PROXY` | di-set compose | khusus layanan `playwright` |
+| `EGRESS_HOST`, `EGRESS_PORT` | `127.0.0.1`, `3128` | khusus layanan `egress` |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | kosong, OpenAI, `gpt-6-luna` | untuk `/v1/extract` |
+| `POSTGRES_PASSWORD` | `postgres` | hanya berlaku untuk volume baru |
+| `PORT`, `HOST`, `WORKERS` | - | dibaca `start.sh`; image Docker memakai 3002 dan 2 worker |
+| `LOG_LEVEL` | `INFO` | |
 
-1. **POST /v1/scrape** — Single URL → markdown/html/json/screenshot/links
-2. **POST /v1/crawl** — Recursive BFS crawl with depth/path controls
-3. **POST /v1/map** — Fast URL discovery (sitemap + link extraction)
-4. **POST /v1/extract** — Structured JSON extraction via LLM + JSON Schema
-5. **POST /v1/batch/scrape** — Concurrent multi-URL scraping
-6. **Async job system** — `GET /v1/jobs/{id}` for status + partial results
-7. **Adaptive self-healing scraping** — Scrapling selectors survive DOM changes; 3-tier fallback (static → stealthy → browser)
-8. **Stealth & anti-bot** — StealthyFetcher, Cloudflare bypass, optional proxy rotation
-9. **Caching + dedup + rate limiting** — Redis cache (configurable TTL), URL dedup in crawl frontier, per-key sliding-window rate limit
-10. **Auth + Admin + Observability** — API key auth, admin dashboard, `/health`, `/ready`, `/metrics`
+## Tes
 
----
+```bash
+pip install -r requirements-test.txt
+pytest                                   # unit + regresi
+```
 
-## Security Notes
+- Tes regresi butuh PostgreSQL dan Redis **sekali pakai** (isinya dihapus):
+  `TEST_DATABASE_URL` dan `TEST_REDIS_URL`. Tanpa itu tes tersebut dilewati.
+  Targetnya server HTTP lokal; tidak ada permintaan ke internet.
+- `tests/regression/test_renderer.py` jalan bila `CHROMIUM_EXECUTABLE_PATH` dan
+  `RENDERER_NODE_PATH` (folder `node_modules` berisi `playwright-core`) diisi.
+- Tes integrasi (`tests/integration`, `tests/test_scrape.py`) butuh stack yang hidup
+  (`SCRAPEFORGE_BASE_URL`) dan sebagian mengakses situs sungguhan.
 
-- `KEY_HASH_SECRET` **must** be set to a random 32-byte hex string before creating API keys. Changing it later invalidates all existing keys.
-- `ADMIN_KEY` should be a strong random string. The admin dashboard is not rate-limited, so restrict network access in production.
-- All outbound requests are SSRF-protected (blocks private IPs and cloud metadata endpoints).
-- API keys are stored as HMAC-SHA256 hashes; plaintext keys are never persisted.
-- For production: add a reverse proxy (nginx/Caddy) with HTTPS in front of port 3002.
+## Etika dan batasan
 
----
+`robots.txt` dihormati secara default (galat server atau jaringan saat mengambilnya berarti
+"jangan"), User-Agent jujur, dan pengambilan per host dibatasi. Pastikan Anda berhak
+mengambil data dari situs tujuan.
 
-## Docs
+Belum ada: screenshot, pembatalan job, penghapusan otomatis data lama, paginasi hasil job.
 
-- [`docs/API.md`](docs/API.md) — Full API reference with request/response schemas
-- [`docs/RESEARCH.md`](docs/RESEARCH.md) — Scrapling vs alternatives comparison matrix
-- [`docs/ADR/`](docs/ADR/) — Architecture decision records
+## Dokumen
+
+- [docs/API.md](docs/API.md) - referensi API
+- [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) - hasil audit keamanan dan risiko sisa
+- [docs/RESEARCH.md](docs/RESEARCH.md) - proyek pembanding
+- [LICENSE](LICENSE)
