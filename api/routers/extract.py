@@ -32,7 +32,7 @@ router = APIRouter(prefix="/v1", tags=["extract"])
 
 _LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 _LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
-_LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
+_LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-6-luna")
 
 
 class ExtractRequest(BaseModel):
@@ -130,7 +130,6 @@ async def _llm_extract(content: str, schema: dict, prompt: str) -> Any:
                 {"role": "user", "content": user_prompt},
             ],
             response_format={"type": "json_object"},
-            temperature=0,
         )
         raw = resp.choices[0].message.content or "{}"
         return json.loads(raw)

@@ -97,7 +97,7 @@ python -m arq worker.main.WorkerSettings     # worker (terminal lain, env yang s
 | `PLAYWRIGHT_URL` | `http://playwright:3000/render` | layanan render |
 | `EGRESS_PROXY` | di-set compose | khusus layanan `playwright` |
 | `EGRESS_HOST`, `EGRESS_PORT` | `127.0.0.1`, `3128` | khusus layanan `egress` |
-| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | kosong, OpenAI, `gpt-4o-mini` | untuk `/v1/extract` |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | kosong, OpenAI, `gpt-6-luna` | untuk `/v1/extract` |
 | `POSTGRES_PASSWORD` | `postgres` | hanya berlaku untuk volume baru |
 | `PORT`, `HOST`, `WORKERS` | - | dibaca `start.sh`; image Docker memakai 3002 dan 2 worker |
 | `LOG_LEVEL` | `INFO` | |
